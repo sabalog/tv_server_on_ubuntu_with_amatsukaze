@@ -179,6 +179,7 @@ chmod 600 /home/tv-recorder/Scripts/nas_TvRecorder.conf
 | `converted_dir` | `/mnt/converted_files` | Amatsukaze の変換出力先 |
 | `amatsukaze_cmd` | `/home/tv-recorder/Amatsukaze/Amatsukaze/exe_files/AmatsukazeAddTask` | AddTask コマンドのパス |
 | `amatsukaze_ip` / `amatsukaze_service` | `localhost` / `QsvEnc` | 接続先とプロファイル名 |
+| `amatsukaze_alias_dir` | `/home/tv-recorder/Scripts/amatsukaze_alias` | ファイル名に半角 `"` を含む TS を Amatsukaze へ渡すための別名リンクの置き場（後述）。`Reconvert.py` の `ALIAS_DIR` と揃える |
 | `max_size_hdd_gb` / `max_size_converted_gb` / `max_size_nas_gb` | `4500` / `150` / `4000` | 各ストレージの容量上限（GB） |
 | `retention_policies_hdd` / `retention_policies_nas` | 上表のとおり | ディレクトリ別の保持日数と容量上限 |
 | `skip_folders_ts` | `['no_conversion']` | 変換・バックアップの対象外フォルダ |
@@ -245,6 +246,20 @@ DryRun 中は Phase 3 の時間帯制限も無視されるため、全フェー�
 ログは `process_TvRecorder.log` と標準出力の両方にリアルタイム出力されますが、
 **処理対象が何も無かった実行では意図的に無出力** です（cron の毎回実行でログが肥大しないため）。
 WARNING 以上が発生した場合は、それまでの経緯ごとまとめて出力されます。
+
+#### ファイル名に半角 `"` を含む録画
+
+Amatsukaze は、ファイル名に半角 `"` を含む TS（例: `…極上“銭湯"&…“みかん".ts`）を開けず、変換に失敗します。
+録画元 TS は EPGStation の録画情報と紐付いているためリネームはせず、次のように扱います。
+
+- `"` を全角 `＂` に置き換えた名前のシンボリックリンクを `amatsukaze_alias_dir` に作り、
+  そちらを Amatsukaze に渡します。`.trim.avs` があれば同じ名前規則でリンクします。
+- **変換後の `.mp4` / `.ass` / `-enc.log` は `＂` 入りの名前になります**（例: `…“銭湯＂&…“みかん＂.mp4`）。
+  NAS にもこの名前で転送されます。半角 `"` は Windows のファイル名に使えないため、
+  Samba などで Windows から参照する場合にも扱いやすくなります。
+- 元 TS・HDD 上の TS・`.trim.avs` は元の名前のままです。INI にも元の名前で記録されます。
+- リンクは元 TS が削除された時点で、Phase 1 の後始末で自動的に削除されます。
+- `Reconvert.py` による再変換も同じ仕組みで動作します。
 
 ### `Reconvert.py` — CM カットのやり直し
 
