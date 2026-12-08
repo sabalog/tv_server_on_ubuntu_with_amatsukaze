@@ -31,6 +31,49 @@ DEFAULT_PROFILE = "QsvEnc"
 # AddTask はタスク登録のみなので短くてよい
 CLI_TIMEOUT_SEC = 60
 
+# ファイル名に '"' を含むTSを Amatsukaze へ渡すための別名リンクの置き場。
+# TvRecorder.py の Config.amatsukaze_alias_dir と同じパスにすること。
+ALIAS_DIR = Path("/home/tv-recorder/Scripts/amatsukaze_alias")
+
+# Amatsukaze はファイル名に半角 '"' を含む入力を開けないため、元のTSは
+# リネームせず、'"' を全角 '＂' に置き換えた名前の別名リンクを渡す。
+# 出力ファイル名もこの名前から付く。TvRecorder.py の amatsukaze_safe_name と揃えること。
+_AMATSUKAZE_NAME_MAP = str.maketrans({'"': '＂'})
+
+def amatsukaze_safe_name(name):
+    return name.translate(_AMATSUKAZE_NAME_MAP)
+
+def _replace_symlink(link, target):
+    tmp = link.with_name(f"{link.name}.tmp.{os.getpid()}")
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink()
+    tmp.symlink_to(target)
+    os.replace(tmp, link)
+
+def prepare_amatsukaze_input(src):
+    """src を Amatsukaze へ渡すためのパスを返す（必要なら別名リンクを作る）。"""
+    safe_name = amatsukaze_safe_name(src.name)
+    if safe_name == src.name:
+        return src
+
+    link = ALIAS_DIR / safe_name
+    if DRY_RUN_MODE:
+        print(f"  [DryRun] Would link: {link} -> {src}")
+        return link
+
+    target = Path(os.path.abspath(src))
+    ALIAS_DIR.mkdir(parents=True, exist_ok=True)
+    _replace_symlink(link, target)
+    # 手編集した Trim を Amatsukaze に読ませるため、avs もリンク名に合わせる
+    src_avs = Path(f"{target}.trim.avs")
+    link_avs = Path(f"{link}.trim.avs")
+    if src_avs.exists():
+        _replace_symlink(link_avs, src_avs)
+    elif link_avs.is_symlink():
+        link_avs.unlink()
+    print(f"  -> Link: ファイル名に '\"' を含むため別名で登録します: {link.name}")
+    return link
+
 
 @contextmanager
 def exclusive_lock(lock_path):
@@ -193,12 +236,14 @@ def convert_single_file(input_file_path, cli_path, server_ip, profile):
         if not DRY_RUN_MODE:
             output_dir.mkdir(parents=True, exist_ok=True)
 
-        delete_existing_converted_files(output_dir, input_path.stem)
+        # 出力ファイル名は Amatsukaze に渡した名前から付く
+        enc_input = prepare_amatsukaze_input(input_path)
+        delete_existing_converted_files(output_dir, enc_input.stem)
 
         cmd = [
             cli_path,
             "-ip", server_ip,
-            "-f", str(input_path),
+            "-f", str(enc_input),
             "-o", str(output_dir),
             "-s", profile
         ]
@@ -336,8 +381,10 @@ def main():
             for idx in selected_indices:
                 target_file = candidates[idx]["path"]
                 
-                print(f"\n[Cleanup] 過去の変換ファイルを部分一致で検索・削除します: {target_file.stem}")
-                delete_files_by_partial_match(CONVERTED_BASE, target_file.stem)
+                # 出力ファイル名は Amatsukaze に渡した名前（amatsukaze_safe_name）から付く
+                out_stem = Path(amatsukaze_safe_name(target_file.name)).stem
+                print(f"\n[Cleanup] 過去の変換ファイルを部分一致で検索・削除します: {out_stem}")
+                delete_files_by_partial_match(CONVERTED_BASE, out_stem)
                 
                 convert_single_file(target_file, DEFAULT_CLI_PATH, DEFAULT_SERVER_IP, DEFAULT_PROFILE)
     except KeyboardInterrupt:

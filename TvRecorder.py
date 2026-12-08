@@ -168,6 +168,56 @@ def is_output_of(stem: str, base_stem: str) -> bool:
         return False
     return _OUTPUT_SUFFIX_PTN.match(norm_stem[len(norm_base):]) is not None
 
+# Amatsukaze はファイル名に半角 '"' を含む入力を、'"' が欠落したパスで
+# 開こうとして失敗する（内部でパスを '"' で括ったコマンドラインへ埋め込む
+# ためと考えられる）。録画元TSは EPGStation の録画情報と紐付いているため
+# リネームせず、'"' を全角 '＂' に置き換えた名前のシンボリックリンクを
+# Config.amatsukaze_alias_dir に作り、そちらを Amatsukaze へ渡す。
+# 出力ファイル名はリンク名から付くので、出力側の名前を求めるときもこの変換を通す。
+# Reconvert.py にも同じ変換があるため、変更するときは両方揃えること。
+_AMATSUKAZE_NAME_MAP = str.maketrans({'"': '＂'})
+
+def amatsukaze_safe_name(name: str) -> str:
+    """Amatsukaze へ渡す（＝出力ファイル名の元になる）ファイル名を返す。"""
+    return name.translate(_AMATSUKAZE_NAME_MAP)
+
+def _replace_symlink(link: Path, target: Path) -> None:
+    """link を target へのシンボリックリンクにする（既存のリンクは置き換える）。"""
+    tmp = link.with_name(f"{link.name}.tmp.{os.getpid()}")
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink()
+    tmp.symlink_to(target)
+    os.replace(tmp, link)
+
+def prepare_amatsukaze_input(src: Path, alias_dir: Path, dry_run: bool) -> Path:
+    """src を Amatsukaze へ渡すためのパスを返す。
+
+    ファイル名が安全ならそのまま src を返す。そうでなければ alias_dir に
+    安全な名前のシンボリックリンクを作って返す。Amatsukaze は入力の隣の
+    <入力名>.trim.avs を手動Trimとして読むため、avs があればそのリンクも作る。
+    失敗時は OSError を送出する。
+    """
+    safe_name = amatsukaze_safe_name(src.name)
+    if safe_name == src.name:
+        return src
+
+    link = alias_dir / safe_name
+    if dry_run:
+        return link
+
+    target = Path(os.path.abspath(src))
+    alias_dir.mkdir(parents=True, exist_ok=True)
+    _replace_symlink(link, target)
+
+    src_avs = Path(f"{target}.trim.avs")
+    link_avs = Path(f"{link}.trim.avs")
+    if src_avs.exists():
+        _replace_symlink(link_avs, src_avs)
+    elif link_avs.is_symlink():
+        # 前回のリンクが残っていると、消したはずの Trim が使われてしまう
+        link_avs.unlink()
+    return link
+
 # =========================================================
 # 1. 設定管理 (Configuration)
 # =========================================================
@@ -243,6 +293,10 @@ class Config:
     amatsukaze_cmd: str = "/home/tv-recorder/Amatsukaze/Amatsukaze/exe_files/AmatsukazeAddTask"
     amatsukaze_ip: str = "localhost"
     amatsukaze_service: str = "QsvEnc"
+    # ファイル名に '"' を含むTSを Amatsukaze へ渡すための別名リンクの置き場
+    # （amatsukaze_safe_name を参照）。Reconvert.ALIAS_DIR と同じパスにすること。
+    # 録画元・変換先のディレクトリ内に置くと、スキャンや容量計算に紛れ込むため分ける。
+    amatsukaze_alias_dir: Path = Path("/home/tv-recorder/Scripts/amatsukaze_alias")
 
     @property
     def is_hdd_copy_time_window(self) -> bool:
@@ -878,14 +932,50 @@ class TsConverterPipeline(BasePipeline):
     def _cleanup(self):
         self.cleaner.enforce_size_limit(self.cfg.converted_dir, self.cfg.max_size_converted_gb, self.cfg.converted_exclude_dirs)
         self._cleanup_empty_dirs_local(self.cfg.converted_dir)
+        self._cleanup_amatsukaze_aliases()
+
+    def _cleanup_amatsukaze_aliases(self):
+        """リンク先のTSが無くなった別名リンクを削除する。
+
+        変換は Amatsukaze 側で非同期に行われるため、登録直後には消せない。
+        元のTSが削除された時点で不要になったとみなす。
+        """
+        alias_dir = self.cfg.amatsukaze_alias_dir
+        try:
+            if not alias_dir.is_dir(): return
+            stale = [p for p in alias_dir.iterdir() if p.is_symlink() and not p.exists()]
+        except OSError as e:
+            logging.warning(f"  別名リンクのディレクトリを確認できません: {alias_dir} ({e})")
+            return
+        for p in stale:
+            if self.cfg.dry_run:
+                logging.info(f"  [DryRun] 別名リンク削除: {p.name}")
+                continue
+            try:
+                p.unlink()
+                logging.info(f"  別名リンク削除: {p.name}")
+            except OSError as e:
+                logging.warning(f"  別名リンクの削除失敗: {p} ({e})")
 
     def _process(self, task):
-        src = task['src']
+        src, rel = task['src'], task['rel']
         logging.info(f"[Converter] 登録: {src.name} ({format_bytes(task['size'])})")
-        out_dir = self.cfg.converted_dir / task['rel'].parent
-        
-        if self._prepare_out_dir(out_dir, src.stem) and self._exec_amatsukaze(src, out_dir):
-            log_file = out_dir / f"{src.stem}-enc.log"
+        out_dir = self.cfg.converted_dir / rel.parent
+
+        # 元のTSはリネームせず、必要なら安全な名前の別名リンク経由で渡す
+        try:
+            enc_input = prepare_amatsukaze_input(src, self.cfg.amatsukaze_alias_dir, self.cfg.dry_run)
+        except OSError as e:
+            logging.error(f"  -> 別名リンクを作成できないため変換をスキップします: {e}")
+            return
+        if enc_input != src:
+            prefix = "[DryRun] " if self.cfg.dry_run else ""
+            logging.info(f"  -> {prefix}ファイル名に '\"' を含むため別名で登録: {enc_input}")
+
+        # 出力ファイル名は Amatsukaze に渡した名前から付く
+        out_stem = enc_input.stem
+        if self._prepare_out_dir(out_dir, out_stem) and self._exec_amatsukaze(enc_input, out_dir):
+            log_file = out_dir / f"{out_stem}-enc.log"
             try:
                 if not self.cfg.dry_run:
                     log_file.touch()
@@ -1399,7 +1489,8 @@ class TsBackupPipeline(BasePipeline):
                 self._create_trim_avs(task)
 
     def _create_trim_avs(self, task):
-        src_stem = task['src'].stem
+        # 出力名は Amatsukaze へ渡した名前（amatsukaze_safe_name）から付いている
+        src_stem = Path(amatsukaze_safe_name(task['src'].name)).stem
         log_file = self.cfg.converted_dir / task['rel'].parent / f"{src_stem}-enc.log"
         
         if not log_file.exists(): return
@@ -1445,7 +1536,8 @@ class TsBackupPipeline(BasePipeline):
             file_size = src.stat().st_size
             free_space = shutil.disk_usage(dest.parent).free
             if free_space < file_size:
-                logging.error(f"  -> HDD容量不足 (空き: {format_bytes(free_space)}, 必要: {format_bytes(file_size)})")
+                logging.error(f"  -> HDD容量不足 (空き: {format_bytes(free_space)}, "
+                              f"必要: {format_bytes(file_size)})")
                 return False
 
             logging.info(f"  -> Copy開始 ({format_bytes(file_size)})")
